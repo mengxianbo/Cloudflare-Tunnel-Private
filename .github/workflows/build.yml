@@ -187,9 +187,11 @@ jobs:
           test "$(find release-assets -maxdepth 1 -type f -name '*.ipk' | wc -l)" -eq 6
           ls -lh release-assets/
 
-      - name: Create release and upload IPK packages
+      - name: Create public release and upload IPK packages
         uses: softprops/action-gh-release@v2
         with:
+          repository: mengxianbo/Cloudflare-Tunnel
+          token: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
           tag_name: ${{ github.ref_name }}
           name: Cloudflare Tunnel for OpenWrt ${{ github.ref_name }}
           generate_release_notes: true
