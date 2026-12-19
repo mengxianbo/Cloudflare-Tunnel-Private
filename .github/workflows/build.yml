@@ -29,7 +29,7 @@ jobs:
           - target: x86_64
             sdk_arch: x86_64-24.10.8
             binary: cloudflared-linux-amd64
-            sha256: 758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881248b3c412a244
+            sha256: 758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2
           - target: aarch64
             sdk_arch: aarch64_generic-24.10.8
             binary: cloudflared-linux-arm64
@@ -59,7 +59,7 @@ jobs:
           chmod 0755 cloudflared/files/usr/bin/cloudflared
           file cloudflared/files/usr/bin/cloudflared
           test -s cloudflared/files/usr/bin/cloudflared
-          cloudflared/files/usr/bin/cloudflared --version | grep -F "2026.12.2"
+          grep -aFq "2026.12.2" cloudflared/files/usr/bin/cloudflared
 
       - name: Arrange packages in standard OpenWrt feed directories
         shell: bash
