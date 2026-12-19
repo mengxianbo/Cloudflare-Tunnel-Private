@@ -65,15 +65,15 @@ jobs:
           - target: x86_64
             sdk_arch: x86_64-24.10.8
             binary: cloudflared-linux-amd64
-            sha256: 0b11d07d65a43a66da5f9a883a8defe8aa5da0d69b4cfcf461601cd32cbf7657
+            sha256: 758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881248b3c412a244
           - target: aarch64
             sdk_arch: aarch64_generic-24.10.8
             binary: cloudflared-linux-arm64
-            sha256: b577984c074b37547753266775915340caf31b43893d26f62093bec172b89ae9
+            sha256: 4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947
           - target: armhf
             sdk_arch: arm_cortex-a7_neon-vfpv4-24.10.8
             binary: cloudflared-linux-armhf
-            sha256: c9d42486f30350fe2ab6317438315f5316478c97e6369d9bae80bfa23f7c1c42
+            sha256: b27d4805874a1731e11ef0830a586e3bc522fd17530c3feecc897897fcb6d7ab
     name: Build ${{ matrix.target }} packages
     steps:
       - name: Checkout
@@ -82,7 +82,7 @@ jobs:
       - name: Download and verify official Cloudflare cloudflared binary
         shell: bash
         env:
-          CLOUDFLARED_VERSION: 2026.12.1
+          CLOUDFLARED_VERSION: 2026.12.2
           CLOUDFLARED_ASSET: ${{ matrix.binary }}
           CLOUDFLARED_SHA256: ${{ matrix.sha256 }}
         run: |
@@ -95,6 +95,7 @@ jobs:
           chmod 0755 cloudflared/files/usr/bin/cloudflared
           file cloudflared/files/usr/bin/cloudflared
           test -s cloudflared/files/usr/bin/cloudflared
+          cloudflared/files/usr/bin/cloudflared --version | grep -F "2026.12.2"
 
       - name: Arrange packages in standard OpenWrt feed directories
         shell: bash
