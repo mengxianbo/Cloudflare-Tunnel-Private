@@ -7,132 +7,208 @@ EXTRA_HELP="\tstart_tunnel <id>  Start one configured tunnel\n\tstop_tunnel <id>
 
 PROG=/usr/bin/cloudflared
 RUNDIR=/var/run/cloudflare-tunnel
+CF_USER=cloudflared
+CF_GROUP=cloudflared
+BYPASS_TABLE=cloudflare_tunnel
+BYPASS_MARK=0x4f52
 
 valid_id() {
-	case "$1" in
-		''|*[!a-zA-Z0-9_]*) return 1 ;;
-	esac
-	[ "${#1}" -le 48 ]
+\tcase "$1" in
+\t\t''|*[!a-zA-Z0-9_]*) return 1 ;;
+\tesac
+\t[ "${#1}" -le 48 ]
 }
 
 service_name() {
-	printf 'cloudflare-tunnel-%s' "$1"
+\tprintf 'cloudflare-tunnel-%s' "$1"
 }
 
 token_path() {
-	printf '%s/%s.token' "$RUNDIR" "$1"
+\tprintf '%s/%s.token' "$RUNDIR" "$1"
+}
+
+ensure_service_user() {
+\tif ! id "$CF_USER" >/dev/null 2>&1; then
+\t\taddgroup -S "$CF_GROUP" >/dev/null 2>&1 || {
+\t\t\tlogger -t cloudflare-tunnel "Cannot create dedicated group $CF_GROUP"
+\t\t\treturn 1
+\t\t}
+\t\tadduser -S -D -H -G "$CF_GROUP" -h "$RUNDIR" -s /bin/false "$CF_USER" >/dev/null 2>&1 || {
+\t\t\tlogger -t cloudflare-tunnel "Cannot create dedicated user $CF_USER"
+\t\t\treturn 1
+\t\t}
+\tfi
+\tCF_UID="$(id -u "$CF_USER" 2>/dev/null)"
+\t[ -n "$CF_UID" ] || return 1
+\tmkdir -p "$RUNDIR"
+\tchown root:"$CF_GROUP" "$RUNDIR"
+\tchmod 750 "$RUNDIR"
+}
+
+ensure_passwall_bypass() {
+\tlocal chain
+\tcommand -v nft >/dev/null 2>&1 || {
+\t\tlogger -t cloudflare-tunnel "nft command unavailable; refusing to start without PassWall isolation"
+\t\treturn 1
+\t}
+\t[ -n "$CF_UID" ] || CF_UID="$(id -u "$CF_USER" 2>/dev/null)"
+\t[ -n "$CF_UID" ] || return 1
+
+\tif ! nft list table inet "$BYPASS_TABLE" >/dev/null 2>&1; then
+\t\tnft add table inet "$BYPASS_TABLE" || return 1
+\tfi
+\tif ! nft list chain inet "$BYPASS_TABLE" output >/dev/null 2>&1; then
+\t\tnft add chain inet "$BYPASS_TABLE" output '{ type route hook output priority -160; policy accept; }' || return 1
+\tfi
+\tchain="$(nft -a list chain inet "$BYPASS_TABLE" output 2>/dev/null)"
+\tprintf '%s\n' "$chain" | grep -Fq "meta skuid $CF_UID" || {
+\t\tnft add rule inet "$BYPASS_TABLE" output meta skuid "$CF_UID" meta mark set "$BYPASS_MARK" comment '"Cloudflare-Tunnel PassWall bypass"' || return 1
+\t}
+\treturn 0
+}
+
+cloudflared_process_running() {
+\tlocal proc uid cmd
+\tfor proc in /proc/[0-9]*; do
+\t\t[ -r "$proc/cmdline" ] && [ -r "$proc/status" ] || continue
+\t\tcmd="$(tr '\\000' ' ' < "$proc/cmdline" 2>/dev/null)"
+\t\tcase "$cmd" in
+\t\t\t"$PROG tunnel "*) ;;
+\t\t\t*) continue ;;
+\t\tesac
+\t\tuid="$(awk '/^Uid:/{print $2; exit}' "$proc/status" 2>/dev/null)"
+\t\t[ "$uid" = "$CF_UID" ] && return 0
+\tdone
+\treturn 1
+}
+
+cleanup_passwall_bypass_if_idle() {
+\tCF_UID="$(id -u "$CF_USER" 2>/dev/null)"
+\t[ -n "$CF_UID" ] || return 0
+\tif ! cloudflared_process_running; then
+\t\tnft delete table inet "$BYPASS_TABLE" >/dev/null 2>&1
+\tfi
 }
 
 load_tunnel() {
-	local id="$1"
-	uci -q get "cloudflare_tunnel.$id"
+\tlocal id="$1"
+\tuci -q get "cloudflare_tunnel.$id"
 }
 
 start_one() {
-	local id="$1" enabled="$2" protocol="$3" token name target svc tokenfile payload
-	valid_id "$id" || return 1
-	[ -x "$PROG" ] || { logger -t cloudflare-tunnel "cloudflared binary not installed"; return 1; }
-	[ "$enabled" = "1" ] || return 0
-	[ "$protocol" = "quic" ] || [ "$protocol" = "http2" ] || protocol=auto
-	token="$(uci -q get "cloudflare_tunnel.$id.token")"
-	[ -n "$token" ] || { logger -t cloudflare-tunnel "Tunnel $id has no token"; return 1; }
+\tlocal id="$1" enabled="$2" protocol="$3" token name svc tokenfile payload rc
+\tvalid_id "$id" || return 1
+\t[ -x "$PROG" ] || { logger -t cloudflare-tunnel "cloudflared binary not installed"; return 1; }
+\t[ "$enabled" = "1" ] || return 0
+\t[ "$protocol" = "quic" ] || [ "$protocol" = "http2" ] || protocol=auto
+\ttoken="$(uci -q get "cloudflare_tunnel.$id.token")"
+\t[ -n "$token" ] || { logger -t cloudflare-tunnel "Tunnel $id has no token"; return 1; }
 
-	mkdir -p "$RUNDIR"
-	chmod 700 "$RUNDIR"
-	tokenfile="$(token_path "$id")"
-	umask 077
-	printf '%s' "$token" > "$tokenfile"
-	chmod 600 "$tokenfile"
-	unset token
+\tensure_service_user || return 1
+\tensure_passwall_bypass || {
+\t\tlogger -t cloudflare-tunnel "Failed to install PassWall bypass; tunnel $id was not started"
+\t\treturn 1
+\t}
 
-	svc="$(service_name "$id")"
-	# Each tunnel is a separate procd service, so start/stop/restart never
-	# signals or reloads another tunnel. The token is read from a root-only
-	# tmpfs file and is never placed in the process command line.
-	payload="{\"name\":\"$svc\",\"instances\":{\"main\":{\"command\":[\"$PROG\",\"tunnel\",\"--no-autoupdate\",\"--loglevel\",\"info\",\"--protocol\",\"$protocol\",\"run\",\"--token-file\",\"$tokenfile\"],\"respawn\":[3600,5,5],\"stdout\":true,\"stderr\":true}}}"
-	ubus call service add "$payload" >/dev/null 2>&1
-	local rc=$?
-	if [ "$rc" -ne 0 ]; then
-		rm -f "$tokenfile"
-		logger -t cloudflare-tunnel "Failed to start tunnel $id"
-		return "$rc"
-	fi
-	name="$(uci -q get "cloudflare_tunnel.$id.name")"
-	logger -t cloudflare-tunnel "Started tunnel $id ($name)"
-	return 0
+\ttokenfile="$(token_path "$id")"
+\tumask 027
+\tprintf '%s' "$token" > "$tokenfile"
+\tchown root:"$CF_GROUP" "$tokenfile"
+\tchmod 640 "$tokenfile"
+\tunset token
+
+\tsvc="$(service_name "$id")"
+\t# Run each tunnel as a dedicated unprivileged account. The nft route
+\t# output chain marks only this UID with OpenRung's PassWall guard mark,
+\t# before PassWall's output chains run. No Cloudflare IP ranges are pinned.
+\tpayload="{\\"name\\":\\"$svc\\",\\"instances\\":{\\"main\\":{\\"command\\":[\\"$PROG\\",\\"tunnel\\",\\"--no-autoupdate\\",\\"--loglevel\\",\\"info\\",\\"--protocol\\",\\"$protocol\\",\\"run\\",\\"--token-file\\",\\"$tokenfile\\"],\\"user\\":\\"$CF_USER\\",\\"respawn\\":[3600,5,5],\\"stdout\\":true,\\"stderr\\":true}}}"
+\tubus call service add "$payload" >/dev/null 2>&1
+\trc=$?
+\tif [ "$rc" -ne 0 ]; then
+\t\trm -f "$tokenfile"
+\t\tlogger -t cloudflare-tunnel "Failed to start tunnel $id"
+\t\tcleanup_passwall_bypass_if_idle
+\t\treturn "$rc"
+\tfi
+\tname="$(uci -q get "cloudflare_tunnel.$id.name")"
+\tlogger -t cloudflare-tunnel "Started isolated tunnel $id ($name) using protocol $protocol"
+\treturn 0
 }
 
 stop_one() {
-	local id="$1" svc tokenfile
-	valid_id "$id" || return 1
-	svc="$(service_name "$id")"
-	ubus call service delete "{\"name\":\"$svc\"}" >/dev/null 2>&1
-	tokenfile="$(token_path "$id")"
-	rm -f "$tokenfile"
-	logger -t cloudflare-tunnel "Stopped tunnel $id"
+\tlocal id="$1" svc tokenfile
+\tvalid_id "$id" || return 1
+\tsvc="$(service_name "$id")"
+\tubus call service delete "{\\"name\\":\\"$svc\\"}" >/dev/null 2>&1
+\ttokenfile="$(token_path "$id")"
+\trm -f "$tokenfile"
+\tlogger -t cloudflare-tunnel "Stopped tunnel $id"
 }
 
 start_tunnel() {
-	local id="$1" enabled protocol
-	valid_id "$id" || { echo "Invalid tunnel ID" >&2; return 1; }
-	enabled="$(uci -q get "cloudflare_tunnel.$id.enabled")"
-	protocol="$(uci -q get "cloudflare_tunnel.$id.protocol")"
-	[ -n "$(uci -q get "cloudflare_tunnel.$id")" ] || return 1
-	start_one "$id" 1 "$protocol"
+\tlocal id="$1" enabled protocol
+\tvalid_id "$id" || { echo "Invalid tunnel ID" >&2; return 1; }
+\tenabled="$(uci -q get "cloudflare_tunnel.$id.enabled")"
+\tprotocol="$(uci -q get "cloudflare_tunnel.$id.protocol")"
+\t[ -n "$(uci -q get "cloudflare_tunnel.$id")" ] || return 1
+\tstart_one "$id" 1 "$protocol"
 }
 
 stop_tunnel() {
-	stop_one "$1"
+\tstop_one "$1"
+\tsleep 1
+\tcleanup_passwall_bypass_if_idle
 }
 
 restart_tunnel() {
-	local id="$1"
-	stop_one "$id"
-	sleep 1
-	start_tunnel "$id"
+\tlocal id="$1"
+\tstop_tunnel "$id"
+\tsleep 1
+\tstart_tunnel "$id"
 }
 
 migrate_legacy_config() {
-	local token enabled protocol
-	token="$(uci -q get cloudflare_tunnel.main.token)"
-	[ -n "$token" ] || return 0
-	[ -n "$(uci -q get cloudflare_tunnel.legacy)" ] && return 0
-	enabled="$(uci -q get cloudflare_tunnel.main.enabled)"
-	protocol="$(uci -q get cloudflare_tunnel.main.protocol)"
-	uci set cloudflare_tunnel.legacy='tunnel'
-	uci set cloudflare_tunnel.legacy.name='旧版隧道'
-	uci set cloudflare_tunnel.legacy.token="$token"
-	uci set cloudflare_tunnel.legacy.target='请在 Cloudflare 后台核对实际服务地址'
-	uci set cloudflare_tunnel.legacy.protocol="${protocol:-auto}"
-	uci set cloudflare_tunnel.legacy.enabled="${enabled:-0}"
-	uci delete cloudflare_tunnel.main
-	uci commit cloudflare_tunnel
-	unset token
-	logger -t cloudflare-tunnel "Migrated legacy single-tunnel configuration"
+\tlocal token enabled protocol
+\ttoken="$(uci -q get cloudflare_tunnel.main.token)"
+\t[ -n "$token" ] || return 0
+\t[ -n "$(uci -q get cloudflare_tunnel.legacy)" ] && return 0
+\tenabled="$(uci -q get cloudflare_tunnel.main.enabled)"
+\tprotocol="$(uci -q get cloudflare_tunnel.main.protocol)"
+\tuci set cloudflare_tunnel.legacy='tunnel'
+\tuci set cloudflare_tunnel.legacy.name='旧版隧道'
+\tuci set cloudflare_tunnel.legacy.token="$token"
+\tuci set cloudflare_tunnel.legacy.target='请在 Cloudflare 后台核对实际服务地址'
+\tuci set cloudflare_tunnel.legacy.protocol="${protocol:-auto}"
+\tuci set cloudflare_tunnel.legacy.enabled="${enabled:-0}"
+\tuci delete cloudflare_tunnel.main
+\tuci commit cloudflare_tunnel
+\tunset token
+\tlogger -t cloudflare-tunnel "Migrated legacy single-tunnel configuration"
 }
 
 start() {
-	[ -x "$PROG" ] || { logger -t cloudflare-tunnel "cloudflared binary not installed"; return 1; }
-	migrate_legacy_config
-	mkdir -p "$RUNDIR"
-	chmod 700 "$RUNDIR"
-	config_load cloudflare_tunnel
-	config_foreach boot_tunnel tunnel
+\t[ -x "$PROG" ] || { logger -t cloudflare-tunnel "cloudflared binary not installed"; return 1; }
+\tmigrate_legacy_config
+\tensure_service_user || return 1
+\tconfig_load cloudflare_tunnel
+\tconfig_foreach boot_tunnel tunnel
 }
 
 boot_tunnel() {
-	local id="$1" enabled protocol
-	enabled="$(uci -q get "cloudflare_tunnel.$id.enabled")"
-	[ "$enabled" = "1" ] || return 0
-	protocol="$(uci -q get "cloudflare_tunnel.$id.protocol")"
-	start_one "$id" "$enabled" "$protocol"
+\tlocal id="$1" enabled protocol
+\tenabled="$(uci -q get "cloudflare_tunnel.$id.enabled")"
+\t[ "$enabled" = "1" ] || return 0
+\tprotocol="$(uci -q get "cloudflare_tunnel.$id.protocol")"
+\tstart_one "$id" "$enabled" "$protocol"
 }
 
 stop() {
-	config_load cloudflare_tunnel
-	config_foreach stop_tunnel_section tunnel
+\tconfig_load cloudflare_tunnel
+\tconfig_foreach stop_tunnel_section tunnel
+\tsleep 1
+\tcleanup_passwall_bypass_if_idle
 }
 
 stop_tunnel_section() {
-	stop_one "$1"
+\tstop_one "$1"
 }
