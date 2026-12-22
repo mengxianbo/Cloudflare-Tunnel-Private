@@ -28,11 +28,13 @@ token_path() {
 }
 
 ensure_service_user() {
-    if ! id "$CF_USER" >/dev/null 2>&1; then
+    if ! grep -q "^$CF_GROUP:" /etc/group 2>/dev/null; then
         addgroup -S "$CF_GROUP" >/dev/null 2>&1 || {
             logger -t cloudflare-tunnel "Cannot create dedicated group $CF_GROUP"
             return 1
         }
+    fi
+    if ! id "$CF_USER" >/dev/null 2>&1; then
         adduser -S -D -H -G "$CF_GROUP" -h "$RUNDIR" -s /bin/false "$CF_USER" >/dev/null 2>&1 || {
             logger -t cloudflare-tunnel "Cannot create dedicated user $CF_USER"
             return 1
