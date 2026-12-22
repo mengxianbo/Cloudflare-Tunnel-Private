@@ -35,7 +35,7 @@ ensure_service_user() {
         }
     fi
     if ! id "$CF_USER" >/dev/null 2>&1; then
-        adduser -S -D -H -G "$CF_GROUP" -h "$RUNDIR" -s /bin/false "$CF_USER" >/dev/null 2>&1 || {
+        adduser -S -D -H -h "$RUNDIR" -s /bin/false "$CF_USER" "$CF_GROUP" >/dev/null 2>&1 || {
             logger -t cloudflare-tunnel "Cannot create dedicated user $CF_USER"
             return 1
         }
