@@ -2,6 +2,11 @@ name: Build and Release OpenWrt IPK
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - 'luci-app-cloudflare-tunnel/**'
+      - 'cloudflared/**'
+      - '.github/workflows/build.yml'
   push:
     branches: [ main ]
     tags: [ 'v*' ]
@@ -42,6 +47,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Validate init script syntax and isolation hooks
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -n luci-app-cloudflare-tunnel/root/etc/init.d/cloudflare-tunnel
+          grep -Fq 'meta skuid' luci-app-cloudflare-tunnel/root/etc/init.d/cloudflare-tunnel
+          grep -Fq 'priority -160' luci-app-cloudflare-tunnel/root/etc/init.d/cloudflare-tunnel
+          grep -Fq '"user":"$CF_USER"' luci-app-cloudflare-tunnel/root/etc/init.d/cloudflare-tunnel
 
       - name: Download and verify official Cloudflare cloudflared binary
         shell: bash
